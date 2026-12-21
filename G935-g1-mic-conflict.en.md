@@ -89,11 +89,13 @@ import subprocess
 import sys
 import time
 
-QUIET = 0.09          # seconds of silence after 0x08 = end of contact bounce
-USB_ID = "0A87"       # G935 USB product id
-VALUE_DOWN = 0x20     # working position -> mic enabled
-VALUE_UP = 0x10       # muted position -> mic disabled
+QUIET = 0.09            # seconds of silence after 0x08 = end of contact bounce
+RECONNECT_DELAY = 2.0   # seconds between reconnect attempts
+USB_ID = "0A87"         # G935 USB product id
+VALUE_DOWN = 0x20       # working position -> mic enabled
+VALUE_UP = 0x10         # muted position -> mic disabled
 MUTE_NUMID = "3"
+ERR_EVENTS = select.POLLHUP | select.POLLERR | select.POLLNVAL
 
 
 def find_hidraw():
@@ -108,11 +110,13 @@ def find_hidraw():
 
 
 def g935_card():
-    out = subprocess.run(["cat", "/proc/asound/cards"],
-                         capture_output=True, text=True).stdout
-    for line in out.splitlines():
-        if "G935" in line:
-            return line.split()[0]
+    try:
+        with open("/proc/asound/cards", "r", encoding="utf-8") as f:
+            for line in f:
+                if "G935" in line:
+                    return line.split()[0]
+    except OSError:
+        pass
     return None
 
 
@@ -127,40 +131,47 @@ def log(msg):
     sys.stderr.flush()
 
 
-def main():
-    card = g935_card()
-    if not card:
-        log("FATAL: G935 not found in /proc/asound/cards")
-        sys.exit(1)
-    log("start, ALSA card " + str(card))
-    alsa_set(card, True)
+def watch_device(card, fd):
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
 
-    hidraw = find_hidraw()
-    if not hidraw:
-        log("FATAL: no hidraw found for G935")
-        sys.exit(1)
-    log("hidraw: " + hidraw)
-    fd = os.open(hidraw, os.O_RDWR | os.O_NONBLOCK)
     last_data = None
     last_seen = 0.0
     last_acted = None
 
     while True:
-        try:
-            r, _, _ = select.select([fd], [], [], 0.1)
-        except OSError:
-            time.sleep(0.1)
-            continue
-        if r:
-            try:
-                data = os.read(fd, 64)
-            except OSError:
-                data = None
-            if data and data[0] == 0x08 and len(data) >= 2:
-                last_data = data[1]
-                last_seen = time.time()
+        if last_data is not None:
+            remaining = QUIET - (time.monotonic() - last_seen)
+            timeout_ms = max(0, int(remaining * 1000))
+        else:
+            timeout_ms = None
 
-        if last_data is not None and (time.time() - last_seen) >= QUIET:
+        try:
+            events = poller.poll(timeout_ms)
+        except OSError as exc:
+            log("poll error: " + str(exc))
+            return
+
+        for _, event in events:
+            if event & ERR_EVENTS:
+                log("device disconnected (poll event=0x%x)" % event)
+                return
+            if event & select.POLLIN:
+                try:
+                    data = os.read(fd, 64)
+                except BlockingIOError:
+                    continue
+                except OSError as exc:
+                    log("device disconnected (read: %s)" % exc)
+                    return
+                if not data:
+                    log("device disconnected (EOF)")
+                    return
+                if data[0] == 0x08 and len(data) >= 2:
+                    last_data = data[1]
+                    last_seen = time.monotonic()
+
+        if last_data is not None and (time.monotonic() - last_seen) >= QUIET:
             if last_data != last_acted:
                 last_acted = last_data
                 if last_data == VALUE_DOWN:
@@ -174,8 +185,45 @@ def main():
             last_data = None
 
 
+def main():
+    waiting_logged = False
+    while True:
+        card = g935_card()
+        hidraw = find_hidraw()
+        if not card or not hidraw:
+            if not waiting_logged:
+                log("waiting for G935...")
+                waiting_logged = True
+            time.sleep(RECONNECT_DELAY)
+            continue
+
+        try:
+            fd = os.open(hidraw, os.O_RDWR | os.O_NONBLOCK)
+        except OSError as exc:
+            if not waiting_logged:
+                log("failed to open %s (%s), retrying..." % (hidraw, exc))
+                waiting_logged = True
+            time.sleep(RECONNECT_DELAY)
+            continue
+
+        waiting_logged = False
+        log("start, ALSA card %s, hidraw: %s" % (card, hidraw))
+        alsa_set(card, True)
+        try:
+            watch_device(card, fd)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        time.sleep(RECONNECT_DELAY)
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
 EOF
 chmod +x ~/.local/bin/g935-micd
 
